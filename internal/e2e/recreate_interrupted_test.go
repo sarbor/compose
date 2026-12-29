@@ -35,9 +35,10 @@ func TestRecreateInterruptedRestoresName(t *testing.T) {
 		Step("a recreate interrupted while it stops the old container leaves the replacement under a temporary name",
 			ComposeCmd("up", "-d").WithEnv("V=2").SignaledOnOutput(syscall.SIGINT, "Recreate").SignalAfter(3*time.Second).Within(30*time.Second).MayFail(),
 			ServiceScale("app", 2)).
-		Step("up removes the old container and renames the replacement",
+		Step("up removes the old container, renames the replacement and starts it",
 			ComposeCmd("up", "-d").WithEnv("V=2"),
 			ServiceScale("app", 1),
+			ServiceState("app", "running"),
 			CanonicalNames("app")).
 		Step("the service runs under that name, and up leaves it alone",
 			ComposeCmd("up", "-d").WithEnv("V=2"),

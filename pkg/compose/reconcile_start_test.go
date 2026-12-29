@@ -744,7 +744,6 @@ func TestStartPhaseReplicas_StoppedByPlanRestarts(t *testing.T) {
 	r := &reconciler{
 		observed:       observed,
 		containerNodes: map[string]map[int]*planning.PlanNode{},
-		removedByPlan:  map[string]bool{},
 		stoppedByPlan:  map[string]*planning.PlanNode{oc.ID: stop},
 		connectNodes:   map[string][]*planning.PlanNode{oc.ID: {reconnect}},
 	}

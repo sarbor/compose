@@ -101,17 +101,20 @@ func TestReconcileContainers_TemporaryNameRestoredAfterOldIsRemoved(t *testing.T
 		namedObservedContainer("c-old", "myproject-web-1", "oldhash", container.StateRunning),
 	)
 
-	plan, err := reconcile(t.Context(), project, observed, defaultReconcileOptions(), noPrompt)
+	plan, err := reconcile(t.Context(), project, observed, startScopeOptions(ScopeCreateStart), noPrompt)
 	assert.NilError(t, err)
 
-	// the old container, obsolete, is trimmed as a scale down and holds the
-	// canonical name until then
+	// Both containers carry replica number 1. Only the old container is
+	// removed, and the same up must start the replacement.
 	assert.Equal(t, plan.String(), strings.TrimSpace(`
 [] -> #1 service:web:1, StopContainer, scale down
 [1] -> #2 service:web:1, RemoveContainer, scale down
 [2] -> #3 service:web:1, RenameContainer, restore canonical name
+[] -> #4 service:web:1, StartContainer, start [start:web:1] {start}
 `)+"\n")
+	assert.Equal(t, plan.Nodes[1].Operation.Container.ID, "c-old")
 	assert.Equal(t, plan.Nodes[2].Operation.Container.ID, "c-new")
+	assert.Equal(t, plan.Nodes[3].Operation.Container.ID, "c-new")
 }
 
 func TestReconcileContainers_TemporaryNameNotRestoredWhenRecreated(t *testing.T) {

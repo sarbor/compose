@@ -145,8 +145,9 @@ type reconciler struct {
 	// with the services, plugins included, before it removes the orphans, and a
 	// failing plugin stops it before the orphans.
 	teardownEnds []*planning.PlanNode
-	// removedContainers records, by container ID, the removal ScopeDown planned
-	// for it, so that it is planned once.
+	// removedContainers tracks removals by container ID. An interrupted
+	// recreate can leave two containers with the same replica number, and
+	// the start phase must still start the one we keep.
 	removedContainers map[string]*planning.PlanNode
 	// waitNodes deduplicates OpWaitCondition nodes per (service, condition):
 	// several dependents awaiting the same condition share one node, like
@@ -158,10 +159,6 @@ type reconciler struct {
 	// tracks visited state locally per call and never mutates the graph, and
 	// r.project is never reassigned between the two calls.
 	dependencyGraph *depgraph.Graph
-	// removedByPlan records replicas the create phase condemns (scale-down
-	// stop+remove): the start phase must never plan a start for them — only
-	// what survives the convergence is started.
-	removedByPlan map[string]bool
 	// hookRunnerNodes records, per service, the create-phase nodes that
 	// materialize the pre_start hook runners, so the start-phase RunPreStart
 	// node can depend on them — the executor must never run the hooks before
@@ -218,7 +215,6 @@ func reconcile(ctx context.Context, project *types.Project, observed *observedSt
 		stopEnds:                    map[string][]*planning.PlanNode{},
 		removedContainers:           map[string]*planning.PlanNode{},
 		waitNodes:                   map[string]*planning.PlanNode{},
-		removedByPlan:               map[string]bool{},
 		stoppedByPlan:               map[string]*planning.PlanNode{},
 		hookRunnerNodes:             map[string][]*planning.PlanNode{},
 		connectNodes:                map[string][]*planning.PlanNode{},
@@ -937,13 +933,12 @@ func (r *reconciler) reconcileService(service types.ServiceConfig) error {
 				Container:  &oc.Summary,
 				Timeout:    r.options.Timeout,
 			})
-			removeNode := r.plan.AddNode(planning.Operation{
+			removeNode := r.planRemove(planning.Operation{
 				Type:       planning.OpRemoveContainer,
 				ResourceID: resID,
 				Cause:      "service is now provider-backed",
 				Container:  &oc.Summary,
-			}, "", stopNode)
-			r.removedByPlan[resID] = true
+			}, stopNode)
 			// the provider run deploys the relay: the canonical name must
 			// be free by then
 			deps = append(deps, removeNode)
@@ -997,9 +992,6 @@ func (r *reconciler) reconcileService(service types.ServiceConfig) error {
 	// untouched — the start phase will then skip pre_start, so no hook
 	// runner is needed.
 	keptRunning := false
-	// removedByID maps the containers the scale-down below removes to their
-	// remove node; upToDate lists the containers kept as they are.
-	removedByID := map[string]*planning.PlanNode{}
 	var upToDate []*observedContainer
 
 	// Process existing containers
@@ -1016,14 +1008,12 @@ func (r *reconciler) reconcileService(service types.ServiceConfig) error {
 				Container:  &containers[i].Summary,
 				Timeout:    r.options.Timeout,
 			})
-			lastNode = r.plan.AddNode(planning.Operation{
+			lastNode = r.planRemove(planning.Operation{
 				Type:       planning.OpRemoveContainer,
 				ResourceID: resID,
 				Cause:      "scale down",
 				Container:  &containers[i].Summary,
-			}, "", stopNode)
-			r.removedByPlan[resID] = true
-			removedByID[oc.ID] = lastNode
+			}, stopNode)
 			containerNodes = append(containerNodes, lastNode)
 			continue
 		}
@@ -1072,7 +1062,7 @@ func (r *reconciler) reconcileService(service types.ServiceConfig) error {
 		}
 	}
 
-	r.planRestoreNames(service, containers, upToDate, removedByID)
+	r.planRestoreNames(service, containers, upToDate)
 
 	// Scale up: create new containers
 	nextNum := nextContainerNumber(r.observedSummaries(service.Name))
@@ -1432,14 +1422,10 @@ func (r *reconciler) startPhaseReplicas(service types.ServiceConfig) (replicas [
 	seen := map[int]bool{}
 	for i := range r.observed.Containers[service.Name] {
 		oc := &r.observed.Containers[service.Name][i]
-		resID := serviceReplicaID(service.Name, oc.Number)
-		if r.removedByPlan[resID] {
-			// condemned by the create phase (scale-down): gone by the time
-			// the start phase would look, so it neither starts
-			// nor counts as running for the pre_start gating
-			seen[oc.Number] = true
+		if _, removed := r.removedContainers[oc.ID]; removed {
 			continue
 		}
+		resID := serviceReplicaID(service.Name, oc.Number)
 		if node, ok := planned[oc.Number]; ok {
 			seen[oc.Number] = true
 			if node.Operation.Type == planning.OpStartContainer {
@@ -2371,13 +2357,13 @@ func isRecreateTmpName(name, canonicalName string) bool {
 //
 // The node is registered nowhere: the start phase reaches the container by its
 // ID, whatever its name.
-func (r *reconciler) planRestoreNames(service types.ServiceConfig, containers []observedContainer, upToDate []*observedContainer, removedByID map[string]*planning.PlanNode) {
+func (r *reconciler) planRestoreNames(service types.ServiceConfig, containers []observedContainer, upToDate []*observedContainer) {
 	for _, oc := range upToDate {
 		canonical := naming.ContainerName(r.project.Name, service, oc.Number)
 		if !isRecreateTmpName(oc.Name, canonical) {
 			continue
 		}
-		deps, free := nodesFreeingName(containers, canonical, removedByID)
+		deps, free := nodesFreeingName(containers, canonical, r.removedContainers)
 		if !free {
 			continue
 		}
